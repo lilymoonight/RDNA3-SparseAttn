@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.hsaco
+*.tmp.hsaco
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.DS_Store
+Thumbs.db
+desktop.ini
