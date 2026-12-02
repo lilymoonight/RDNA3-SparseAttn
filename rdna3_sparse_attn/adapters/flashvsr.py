@@ -107,6 +107,8 @@ def patch_flashvsr_lq_proj(lq_proj: nn.Module) -> bool:
         return out.view(T_out, H, W, c_out), new_cache
 
     def _fast_stream_forward(video_clip: torch.Tensor):
+        if not hasattr(lq_proj, "cache") or lq_proj.cache is None:
+            lq_proj.clear_cache()
         if lq_proj.clip_idx == 0:
             first_frame = video_clip[:, :, :1, :, :].repeat(1, 1, 3, 1, 1)
             vc = torch.cat([first_frame, video_clip], dim=2)

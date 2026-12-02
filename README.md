@@ -27,16 +27,18 @@ Running modern Video DiT Super-Resolution models (**FlashVSR / FlashVSR+**, **Se
 
 ## Measured End-to-End Results (AMD Radeon RX 7900 XT 20 GB, Native Windows 11 ROCm)
 
-All end-to-end numbers below were measured on an idle **RX 7900 XT (20 GB, `gfx1100`)** running **native Windows 11 + PyTorch ROCm** (no WSL2, no tiling crashes, 0 NaNs):
+All throughput numbers below are measured on an idle **RX 7900 XT (20 GB, `gfx1100`)** running **native Windows 11 + PyTorch ROCm** (0 NaNs, no WSL2) and normalized to **Output Megapixels per Second (`MP/s`)** at exact model compute resolution so cross-resolution comparisons are transparent:
 
-| Workload | Resolution / Length | Baseline | With `RDNA3-SparseAttn` | Notes |
+| Workload | Exact Compute Resolution (`MP/frame`) | Same-GPU Baseline (Stock PyTorch ROCm) | With `RDNA3-SparseAttn` | True Output-Pixel Speedup & Peak VRAM |
 |---|---|---:|---:|---|
-| **FlashVSR v1.1** (untiled 3×) | `640×360 → 1920×1080`, 3000 frames (2 min) | ~0.96 FPS *(community tiled 544→1088)* | **2.58 FPS** (`388 ms/f`, 19m 38s total) | Full 1080p untiled, 0 OOM/freeze |
-| **FlashVSR+ Base** (untiled 3×) | `640×360 → 1920×1080` | ~0.96 FPS *(community tiled 544→1088)* | **2.16 FPS** | Same kernels on FlashVSR+ Base weights |
-| **SeedVR2-3B** (still photo) | `1688×3000` | `64.01 s` total (`26.56 s` VAE, `13.89 GB` peak) | **`22.16 s`** total (`10.74 s` compute; **`3.56 s` VAE = 7.46×**, `2.94 GB` peak) | Parity vs PyTorch: `MAE 0.324/255`, `PSNR 52.43 dB` |
-| **SeedVR2-7B Sharp FP8** (still photo, 0 BlockSwap) | `2048×3640` | `134.64 s` total (`100.79 s` DiT) | **`35.73 s`** total (**`12.23 s` DiT = 8.24×**) | Parity vs upstream SDPA: `PSNR 45.87 dB` |
-| **SeedVR2-3B** (17-frame video) | `1080p`, 17 frames | `332.5 s` VAE decode *(7.5 GB view leak)* | **`0.268 FPS`** steady (`7.45 s` DiT [3.31×], **`39.71 s` VAE [8.37×]**, `9.76 GB` peak) | Automatic `.clone()` view-leak guard |
-| **SeedVR2-7B Sharp FP8** (17-frame video, `swap=4`) | `1080p`, 17 frames | WDDM thrash / OOM | **`0.225 FPS`** steady (`19.32 s` DiT, `40.22 s` VAE, `11.15 GB` peak) | 4096-token chunked MLP + zero-MIOpen 3D WMMA |
+| **FlashVSR v1.1** (`sr=2.0, kv=2.0`, untiled) | `1920×1024` (`1.966 MP`, 128-aligned 1080p) | Untiled: **OOM (`47.46 GiB` mask)**; Tiled `512×512` (15 tiles, `ov=64`, compute-only): `0.96 FPS` (**`1.88 MP/s`**) | **`2.15 FPS`** (**`4.24 MP/s`**) | **`2.25×` vs same-GPU tiled** *(untiled, zero seams, `6.61 GB` peak)* |
+| **FlashVSR v1.1** (`sr=1.5, kv=3.0`, untiled) | `1920×1024` (`1.966 MP`, 128-aligned 1080p) | Same tiled baseline: `0.96 FPS` (**`1.88 MP/s`**) | **`2.23 FPS`** (**`4.39 MP/s`**) | **`2.33×` vs same-GPU tiled** *(`6.61 GB` peak; `2.58 FPS / 4.44 MP/s` on cropped `1920×896`)* |
+| **SeedVR2-3B** (still photo) | `1688×3000` (`5.064 MP`) | `64.01 s` total (`26.56 s` VAE, `13.89 GB` peak) | **`22.16 s`** total (`10.74 s` compute; **`3.56 s` VAE**) | **VAE `7.46×`**, `13.89 → 2.94 GB` peak (`PSNR 52.43 dB` vs PyTorch) |
+| **SeedVR2-7B Sharp FP8** (still photo, 0 BlockSwap) | `2048×3640` (`7.455 MP`) | `134.64 s` total (`100.79 s` DiT) | **`35.73 s`** total (**`12.23 s` DiT**) | **DiT `8.24×`** (`PSNR 45.87 dB` vs upstream SDPA) |
+| **SeedVR2-3B** (17-frame video) | `1920×1080` (`2.074 MP`), 17 frames | `332.5 s` VAE decode *(7.5 GB view leak)* | **`0.268 FPS`** (**`0.56 MP/s`**; `7.45 s` DiT, **`39.71 s` VAE**) | **DiT `3.31×` / VAE `8.37×`**, `9.76 GB` peak |
+| **SeedVR2-7B Sharp FP8** (17-frame video, `swap=4`) | `1920×1080` (`2.074 MP`), 17 frames | WDDM thrash / OOM | **`0.225 FPS`** (**`0.47 MP/s`**; `19.32 s` DiT, `40.22 s` VAE) | Stable `11.15 GB` peak (4096-token chunked MLP + 3D WMMA) |
+
+> *Cross-repo context (`caokou/ComfyUI-FlashVSR-SeedVR2-AMD-ROCm`, Ubuntu RX 7900 XT):* reports `~0.96 FPS` end-to-end (incl. ComfyUI & encode overhead) on `544→1088 ×2` (`Tiny Fast`, `sr=2.0, kv=2.0`, `tile=256/ov=32`, **9 spatial tiles = 3×3**). Although the second input dimension is unpublished, `3×3` tiling at stride `224` bounds both input sides to `[481, 704]` → output `1088×[962..1408]` (`1.05–1.53 MP/frame`, i.e. `~1.01–1.47 MP/s`). Compared against our pure-compute `4.24 MP/s` at identical `sr=2.0, kv=2.0`, untiled `RDNA3-SparseAttn` delivers **`~2.9×–4.2×` higher output pixel throughput** (and **`2.25×`** against our strict same-machine, same-`1920×1024`, compute-only tiled PyTorch baseline).
 
 ---
 
@@ -247,9 +249,9 @@ rdna3_sparse_attn/
 
 - **核心算子**：Wave32 WMMA 块稀疏 / 稠密 FlashAttention-2（支持 BSHD 零拷贝布局与 `block_sparse_attn_func` 兼容封装）、4-Pass IEEE-754 比特级精确 Radix TopK、零 MIOpen / 零工作区 2D（10×10 LDS Halo + 虚拟历史帧拼接 + Skip/激活融合）与 3D WMMA 卷积（带时序微切片防 WDDM 显存驱逐）、Strided D=128 RMSNorm、原地 3D RoPE、FP8-e4m3fn→BF16 256 项查表反量化。
 - **解耦适配器**：通过纯运行时 monkeypatch 即可为 **FlashVSR / FlashVSR+** 与 **SeedVR2（3B / 7B Sharp FP8）** 接入上述算子，并自动修复 Windows ROCm 下的 MIOpen Conv3d NaN 彩条与 `InflatedCausalConv3d.memory` 7.5 GB 切片视图显存泄漏，无需修改或搬运上游源码。
-- **RX 7900 XT (20 GB) 原生 Windows 11 实测**：
-  - **FlashVSR v1.1** 不分块 1080p（`640×360 → 1920×1080`，3000 帧长视频）：**2.58 FPS**（零卡死 / 零 OOM）；**FlashVSR+ Base**：**2.16 FPS**。
-  - **SeedVR2-3B / 7B Sharp FP8**：7B `2048×3640` 静态图 DiT **8.24×** 加速（`100.79s → 12.23s`），3B 17 帧 1080p 视频 VAE 解码 **8.37×** 加速（`332.5s → 39.71s`，峰值显存 `9.76 GB`）。
+- **RX 7900 XT (20 GB) 原生 Windows 11 实测（按精确输出像素吞吐 `MP/s` 统计）**：
+  - **FlashVSR v1.1**（`1920×1024`，`1.97 MP/帧`，128 对齐 1080p 不分块）：同机原生 PyTorch 不分块直接 **`HIP OOM`（申请 `47.46 GiB` 掩码）**、分块 `512×512`（15 块，纯计算）为 `0.96 FPS / 1.88 MP/s`；接入 `RDNA3-SparseAttn` 后不分块直出达到 **`2.15 FPS / 4.24 MP/s`**（`sr=2.0, kv=2.0`，同机分块纯计算 **`2.25×`**）与 **`2.23 FPS / 4.39 MP/s`**（`sr=1.5, kv=3.0`，**`2.33×`**），峰值显存仅 **`6.61 GB`**、零分块接缝。
+  - **SeedVR2-3B / 7B Sharp FP8**：7B `2048×3640`（`7.46 MP`）静态图 DiT **8.24×** 加速（`100.79s → 12.23s`），3B 17 帧 `1920×1080`（`2.07 MP`）视频 VAE 解码 **8.37×** 加速（`332.5s → 39.71s`，`0.56 MP/s`，峰值显存 `9.76 GB`）。
 - **验证与压测**：安装后直接运行 `python tests/test_cpu_fallback.py`、`python tests/test_parity.py` 与 `python benchmarks/bench_rdna3_kernels.py`。
 
 ---
