@@ -204,6 +204,21 @@ def test_fused_dit_ops_cpu() -> None:
     col = rsa.gather_3x3_replicate_nhwc_bf16(seq, kt=1)
     assert col.shape == (2 * 5 * 7, 9 * 16)
 
+    # RoPE shape guards reject truncated upstream cos_sin tables (e.g., Wan2.1 >1024 latent frames -> 42 dims)
+    bad_cs = torch.randn(L, 42, 2, dtype=torch.float32)
+    try:
+        rsa.fused_qkv_rmsnorm_rope_winpart_1536(qkv_w, g1536, g1536, bad_cs, f=f, h=h, w=w)
+        raise AssertionError("Expected ValueError on truncated cos_sin_f32")
+    except ValueError:
+        pass
+
+    q_bad = torch.randn(16, 4, 64, dtype=torch.bfloat16)
+    try:
+        rsa.rope_qk_inplace_bf16(q_bad, None, torch.randn(12, 64), torch.randn(12, 64))
+        raise AssertionError("Expected ValueError on mismatched cos_f32 length")
+    except ValueError:
+        pass
+
 
 def test_adapters_and_memory_guards_cpu() -> None:
     # 1. KV window clone releases parent storage
@@ -257,6 +272,21 @@ def test_adapters_and_memory_guards_cpu() -> None:
     emb = torch.zeros(1, 6 * 16, dtype=torch.bfloat16)
     out_ada = dit.ada(hid, emb, "out", "in", hid_len=torch.tensor([8]))
     assert out_ada.shape == (8, 16)
+
+    # 4. Wan2.1 / FlashVSR temporal RoPE table extension (>4096 video frames guard)
+    dim_f = 44  # 128 - 2 * (128 // 3)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim_f, 2, dtype=torch.float64)[: dim_f // 2] / dim_f))
+    f_1024 = torch.polar(torch.ones(1024, dim_f // 2, dtype=torch.float64), torch.outer(torch.arange(1024, dtype=torch.float64), inv_freq))
+    h_1024 = torch.ones(1024, 21, dtype=torch.complex128)
+    w_1024 = torch.ones(1024, 21, dtype=torch.complex128)
+    wan_dit = nn.Module()
+    wan_dit.freqs = (f_1024.clone(), h_1024, w_1024)
+    rep = rsa.enable_flashvsr_rdna3_ops(dit=wan_dit, install_shim=False, min_rope_frames=8192)
+    assert rep["rope_freqs_extended"] is True
+    assert wan_dit.freqs[0].shape == (8192, 22)
+    assert torch.equal(wan_dit.freqs[0][:1024], f_1024), "Extended RoPE diverged from original [0:1024]"
+    assert torch.allclose(wan_dit.freqs[0][1024:].abs(), torch.ones(8192 - 1024, 22, dtype=torch.float64), atol=1e-12)
+    assert rsa.extend_wan_rope_freqs(wan_dit, min_latent_frames=8192) is False
 
 
 def main() -> int:

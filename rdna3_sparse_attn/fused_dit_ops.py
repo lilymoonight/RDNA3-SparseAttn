@@ -760,8 +760,13 @@ def rope_qk_inplace_bf16(
     supporting partial rotation (`rot_dim <= D <= 128`).
     """
     L, H, D = q.shape
+    if cos_f32.ndim != 2 or cos_f32.shape[0] != L or sin_f32.shape != cos_f32.shape:
+        raise ValueError(
+            f"cos_f32 and sin_f32 must have shape ({L}, rot_dim), got {tuple(cos_f32.shape)} and {tuple(sin_f32.shape)}"
+        )
     rot_dim = cos_f32.shape[-1]
-    assert rot_dim <= D and (rot_dim % 2 == 0), f"Invalid rot_dim={rot_dim} for D={D}"
+    if rot_dim <= 0 or rot_dim > D or (rot_dim % 2 != 0):
+        raise ValueError(f"Invalid rot_dim={rot_dim} for head_dim D={D}")
     use_hip = (
         q.is_cuda
         and q.dtype == torch.bfloat16
@@ -858,6 +863,13 @@ def fused_qkv_rmsnorm_rope_winpart_1536(
     """
     B, L, D3 = qkv.shape
     assert D3 == 4608 and L == f * h * w and (f % 2 == 0) and (h % 8 == 0) and (w % 8 == 0)
+    if cos_sin_f32.ndim < 2 or cos_sin_f32.shape[0] != L or cos_sin_f32.numel() != L * 128:
+        raise ValueError(
+            f"cos_sin_f32 must have shape ({L}, 64, 2) or ({L}, 128) (128 floats/token), "
+            f"got {tuple(cos_sin_f32.shape)} (possible upstream RoPE table truncation past 1024 latent frames)"
+        )
+    if wq.numel() != 1536 or wk.numel() != 1536:
+        raise ValueError(f"wq and wk must each have 1536 elements, got {wq.numel()} and {wk.numel()}")
     num_wins = B * (f // 2) * (h // 8) * (w // 8)
 
     use_hip = (

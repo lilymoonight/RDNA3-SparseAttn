@@ -10,6 +10,8 @@ Provides clean, zero-vendoring patchers and helpers:
     with 2D 8x8 / 10x10 LDS halo Wave32 WMMA Conv2d, virtual `past_nhwc` concat, algebraic
     `TGrow` <-> `Upsample` commutation, and 1-frame high-res tail micro-batching (~1.4 GB peak).
   - `clone_kv_window`: eliminates streaming KV-cache view leaks (`k_w[-keep:].clone()`).
+  - `extend_wan_rope_freqs`: extends Wan2.1/FlashVSR's default 1024-latent-frame (4096-frame)
+    3D RoPE table so long streaming videos do not suffer silent PyTorch `view(..., 0)` truncation.
 """
 
 from __future__ import annotations
@@ -46,6 +48,37 @@ def clone_kv_window(kv_tensor: torch.Tensor, keep_tokens: int, dim: int = 1) -> 
     slc = [slice(None)] * kv_tensor.ndim
     slc[dim] = slice(-keep_tokens, None)
     return kv_tensor[tuple(slc)].contiguous().clone()
+
+
+def extend_wan_rope_freqs(
+    dit: nn.Module,
+    min_latent_frames: int = 8192,
+    theta: float = 10000.0,
+) -> bool:
+    """
+    Extend Wan2.1 / FlashVSR's precomputed 3D temporal RoPE table (`dit.freqs[0]`) when its
+    length is shorter than `min_latent_frames`.
+
+    Upstream Wan2.1 defaults to `end=1024` latent frames (~4096 video frames = 2m44s @ 25fps).
+    Past index 1024, `dit.freqs[0][t:t+2].view(2, 1, 1, -1)` silently resolves `-1` to `0` in
+    PyTorch instead of raising an IndexError, truncating RoPE from 64 to 42 dims and corrupting
+    or crashing streaming inference on long videos.
+    """
+    freqs = getattr(dit, "freqs", None)
+    if not isinstance(freqs, (tuple, list)) or len(freqs) != 3:
+        return False
+    f_freqs, h_freqs, w_freqs = freqs
+    if not (isinstance(f_freqs, torch.Tensor) and f_freqs.ndim == 2 and f_freqs.is_complex()):
+        return False
+    if f_freqs.shape[0] >= min_latent_frames:
+        return False
+
+    dim_f = int(f_freqs.shape[1]) * 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, dim_f, 2, dtype=torch.float64)[: (dim_f // 2)] / dim_f))
+    angles = torch.outer(torch.arange(int(min_latent_frames), dtype=torch.float64), inv_freq)
+    new_f = torch.polar(torch.ones_like(angles), angles).to(device=f_freqs.device, dtype=f_freqs.dtype)
+    dit.freqs = (new_f, h_freqs, w_freqs)
+    return True
 
 
 def patch_flashvsr_lq_proj(lq_proj: nn.Module) -> bool:
@@ -356,17 +389,20 @@ def enable_flashvsr_rdna3_ops(
     install_shim: bool = True,
     lat_step: int = 1,
     tail_frame_step: int = 1,
+    min_rope_frames: int = 8192,
 ) -> dict[str, object]:
     """
     One-call convenience helper to accelerate a FlashVSR / FlashVSR+ pipeline on AMD RDNA3.
 
     Automatically discovers `pipe.TCDecoder` and `pipe.denoising_model().LQ_proj_in` when
-    passed a pipeline object, and optionally installs the `block_sparse_attn` drop-in shim.
+    passed a pipeline object, optionally installs the `block_sparse_attn` drop-in shim,
+    and extends Wan2.1's temporal 3D RoPE table to `min_rope_frames` latent frames.
     """
     report: dict[str, object] = {
         "block_sparse_attn_shim": False,
         "tcdecoder_patched": False,
         "lq_proj_patched": False,
+        "rope_freqs_extended": False,
     }
     if install_shim:
         report["block_sparse_attn_shim"] = install_block_sparse_attn_shim()
@@ -384,6 +420,9 @@ def enable_flashvsr_rdna3_ops(
 
     if dit is not None and lq_proj is None:
         lq_proj = getattr(dit, "LQ_proj_in", None) or getattr(dit, "lq_proj", None)
+
+    if dit is not None and min_rope_frames > 0:
+        report["rope_freqs_extended"] = extend_wan_rope_freqs(dit, min_latent_frames=min_rope_frames)
 
     if tcdecoder is not None:
         report["tcdecoder_patched"] = patch_flashvsr_tcdecoder(
